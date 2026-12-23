@@ -1,0 +1,11 @@
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+library/
+datasets/
+runs/
+sim/web/node_modules/
+sim/web/dist/
+*.partial/
+*.tsbuildinfo
