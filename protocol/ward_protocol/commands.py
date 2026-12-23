@@ -180,5 +180,14 @@ class PlaySound(CommandParams):
     volume: float = Field(0.7, ge=0.0, le=1.0)
 
 
+@command("behavior")
+class Behavior(CommandParams):
+    """Turn an on-robot behaviour on or off. face_track: follow a face with the head (idle/manual only)."""
+
+    name: Literal["face_track"] = "face_track"
+    enabled: bool = True
+
+
 GENERIC_COMMANDS = [n for n, d in REGISTRY.items() if d.generic]
 WARD_COMMANDS = GENERIC_COMMANDS + ["drive", "teleop", "head", "ears", "eyes", "play_sound"]
+WARD_AGENT_COMMANDS = WARD_COMMANDS + ["behavior"]

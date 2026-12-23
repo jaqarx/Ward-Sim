@@ -22,6 +22,8 @@ def main(argv: list[str] | None = None) -> int:
     s.add_argument("--host", default="127.0.0.1")
     s.add_argument("--port", type=int, default=8000)
     s.add_argument("--library", default="library", help="segment library folder")
+    s.add_argument("--password-file", help="require this password to sign in (also: WARD_SIM_PASSWORD). Use when exposing the server")
+    s.add_argument("--proxy", action="store_true", help="behind a reverse proxy/tunnel: trust X-Forwarded-* headers")
 
     v = sub.add_parser("virtual-robot", help="serve a virtual Ward over the robot API")
     v.add_argument("--host", default="127.0.0.1")
@@ -51,9 +53,18 @@ def main(argv: list[str] | None = None) -> int:
 
         from .app import create_app
 
-        if a.host not in ("127.0.0.1", "localhost", "::1"):
-            print("warning: serving beyond localhost; anyone who can reach this port can drive the robot", file=sys.stderr)
-        uvicorn.run(create_app(a.library), host=a.host, port=a.port, log_level="info")
+        import os
+
+        app = create_app(a.library)
+        password = os.environ.get("WARD_SIM_PASSWORD") or (Path(a.password_file).expanduser().read_text().strip() if a.password_file else "")
+        if password:
+            from .auth import PasswordAuth, load_secret
+
+            app = PasswordAuth(app, password, load_secret(Path("~/.config/ward-sim/session.key").expanduser()))
+            print("sign-in required (password set)", file=sys.stderr)
+        elif a.host not in ("127.0.0.1", "localhost", "::1") or a.proxy:
+            print("warning: reachable beyond this machine with no password; anyone who can reach it can drive the robot", file=sys.stderr)
+        uvicorn.run(app, host=a.host, port=a.port, log_level="info", proxy_headers=a.proxy, forwarded_allow_ips="127.0.0.1" if a.proxy else None)
         return 0
 
     if a.cmd == "virtual-robot":

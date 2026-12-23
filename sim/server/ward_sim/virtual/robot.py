@@ -1,28 +1,25 @@
-"""Virtual Ward: speaks the same Robot Protocol as the real ward-agent.
+"""Virtual Ward: a simulated body on the shared RobotCore.
 
-The core is synchronous and step-driven: `step(dt, t_ns)` advances physics
-and emits telemetry through `sink`. A real-time runner (links/loopback.py,
-robot_server.py) calls it on a timer; the sample generator calls it as fast
+Commands, modes and safety come from ward_agent.core.RobotCore, the same code
+the real ward-agent runs. This class only adds the simulated body: a
+kinematic base with motor lag and skid-steer slip, collisions against the
+World, and ray-cast sensors (camera, ultrasonic, lidar, IMU, encoders).
+
+`step(dt, t_ns)` advances physics and emits telemetry through `sink`. A
+real-time runner calls it on a timer; the sample generator calls it as fast
 as possible with simulated timestamps.
-
-Safety behaviour mirrors what ward-agent must do (SPEC.md section 10.4):
-  * no heartbeat for 500 ms  -> motion target forced to zero
-  * estop latches until reset_estop, rejects motion
-  * idle mode rejects motion
-  * teleop during autonomous mode = intervention -> back to manual
 """
 
 from __future__ import annotations
 
 import math
 from dataclasses import dataclass, field
-from typing import Any, Callable
+from typing import Any
 
 import numpy as np
-from pydantic import ValidationError
 
+from ward_agent.core import EARS, HEAD_NEUTRAL, Rate, RobotCore
 from ward_protocol import commands as cmdreg
-from ward_protocol.messages import Message
 from ward_protocol.pcd import encode_pcd
 from ward_protocol.robot_manifest import (
     ActuatorSpec,
@@ -35,36 +32,7 @@ from ward_protocol.robot_manifest import (
 from .sensors import encode_jpeg, lidar_scan, render_camera, ultrasonic
 from .world import World, make_room
 
-Sink = Callable[[Message, bytes | None], None]
-
-HEARTBEAT_TIMEOUT_NS = 500_000_000
-TELEOP_HOLD_NS = 300_000_000
 ROBOT_RADIUS = 0.13
-EARS = {"happy": (0, 180), "neutral": (50, 130), "sad": (180, 0)}  # (left, right) deg, from jaqarx/Ward
-MOTION_COMMANDS = {"drive", "teleop"}
-
-
-@dataclass
-class _Action:
-    command_id: str
-    name: str
-    done_ns: int
-
-
-@dataclass
-class _Rate:
-    hz: float
-    next_ns: int = 0
-
-    def due(self, t_ns: int) -> bool:
-        if self.hz <= 0:
-            return False
-        if t_ns >= self.next_ns:
-            period = int(1e9 / self.hz)
-            # stay on the grid; don't burst after a stall
-            self.next_ns = max(self.next_ns + period, t_ns - period + 1) if self.next_ns else t_ns + period
-            return True
-        return False
 
 
 @dataclass
@@ -79,31 +47,21 @@ class VirtualWardConfig:
     lidar_hz: float = 10.0
 
 
-class VirtualWard:
+class VirtualWard(RobotCore):
     def __init__(self, config: VirtualWardConfig | None = None, world: World | None = None) -> None:
+        super().__init__()
         self.cfg = config or VirtualWardConfig()
         self.world = world or make_room(self.cfg.seed)
         self.rng = np.random.default_rng(self.cfg.seed)
-        self.sink: Sink = lambda m, p: None
 
         sx, sy, syaw = self.world.spawn
         self.x, self.y, self.yaw = sx, sy, syaw
         self.v = 0.0
         self.w = 0.0
-        self.target = (0.0, 0.0)
-        self.target_until_ns = 0
-        self.mode = "idle"
-        self.estop = False
-        self.head = {"pan_deg": 90.0, "tilt_deg": 130.0}
-        self.ears = "neutral"
-        self.eyes = {"color": "#FFFFFF", "brightness": 1.0, "pattern": "solid", "which": "both"}
         self.battery_v = 8.2
         self.bump = False
         self._in_contact = False
-        self.last_hb_ns = 0
-        self._hb_lost_reported = True
         self.range_m = 4.0
-        self.actions: list[_Action] = []
         # odometry estimate (encoders + gyro), drifts from ground truth
         self.ox, self.oy, self.oyaw = sx, sy, syaw
         self.gyro_bias = float(self.rng.normal(0, 0.004))
@@ -123,13 +81,13 @@ class VirtualWard:
         self.camera_cfg = dict(self.cfg.camera)
         self.lidar_cfg = {"enabled": self.cfg.lidar_enabled, "rate_hz": self.cfg.lidar_hz, "rings": 16, "returns": 2}
         self.rates = {
-            "camera": _Rate(self.camera_cfg["fps"] if self.camera_cfg.get("enabled", True) else 0),
-            "lidar": _Rate(self.lidar_cfg["rate_hz"] if self.lidar_cfg["enabled"] else 0),
-            "imu": _Rate(50),
-            "odometry": _Rate(50),
-            "controls": _Rate(50),
-            "range": _Rate(20),
-            "state": _Rate(10),
+            "camera": Rate(self.camera_cfg["fps"] if self.camera_cfg.get("enabled", True) else 0),
+            "lidar": Rate(self.lidar_cfg["rate_hz"] if self.lidar_cfg["enabled"] else 0),
+            "imu": Rate(50),
+            "odometry": Rate(50),
+            "controls": Rate(50),
+            "range": Rate(20),
+            "state": Rate(10),
         }
 
     # ------------------------------------------------------------------ manifest
@@ -153,7 +111,7 @@ class VirtualWard:
             ],
             actuators=[
                 ActuatorSpec(id="drive", type=self.cfg.kinematics),
-                ActuatorSpec(id="head", type="pan_tilt", neutral_deg={"pan": 90, "tilt": 130}),
+                ActuatorSpec(id="head", type="pan_tilt", neutral_deg={"pan": HEAD_NEUTRAL["pan_deg"], "tilt": HEAD_NEUTRAL["tilt_deg"]}),
                 ActuatorSpec(id="ears", type="servo_pair", poses=list(EARS)),
                 ActuatorSpec(id="eyes", type="lights", count=2, color="rgb"),
                 ActuatorSpec(id="speaker", type="speaker", sounds=["chirp", "purr", "alert"]),
@@ -165,143 +123,32 @@ class VirtualWard:
             world=self.world.name,
         )
 
-    # ------------------------------------------------------------------ messages in
-
-    def handle(self, msg: Message, t_ns: int) -> None:
-        if msg.kind == "heartbeat":
-            self.last_hb_ns = t_ns
-            if self._hb_lost_reported:
-                self._hb_lost_reported = False
-            return
-        if msg.kind == "hello":
-            self.sink(Message(kind="hello", t_ns=t_ns, data={"manifest_hash": self.manifest().hash(), "robot_t_ns": t_ns}), None)
-            return
-        if msg.kind == "cancel":
-            self.actions = [a for a in self.actions if a.command_id != msg.command_id]
-            self._result(msg.command_id or "", "cancelled", t_ns)
-            return
-        if msg.kind != "command" or not msg.name:
-            return
-        cid = msg.id or "?"
-        try:
-            p = cmdreg.validate_params(msg.name, msg.params)
-        except cmdreg.UnknownCommand:
-            return self._ack(cid, "rejected", t_ns, f"unknown command {msg.name!r}")
-        except ValidationError as e:
-            err = e.errors()[0]
-            return self._ack(cid, "rejected", t_ns, f"{'.'.join(map(str, err['loc']))}: {err['msg']}")
-
-        name = msg.name
-        if name == "estop":
-            self.estop = True
-            self.target = (0.0, 0.0)
-            self.actions.clear()
-            self._set_mode("idle", t_ns, reason="estop")
-            self._event("event/estop", {"active": True}, t_ns)
-            return self._ack(cid, "ok", t_ns)
-        if name == "reset_estop":
-            self.estop = False
-            self._event("event/estop", {"active": False}, t_ns)
-            return self._ack(cid, "ok", t_ns)
-        if self.estop and name not in ("ping", "configure", "eyes", "ears"):
-            return self._ack(cid, "rejected", t_ns, "estop active: send reset_estop first")
-
-        if name == "ping":
-            self._ack(cid, "ok", t_ns)
-            return self._result(cid, "done", t_ns, {"robot_t_ns": t_ns})
-        if name == "stop":
-            self.target = (0.0, 0.0)
-            self.target_until_ns = 0
-            self.actions.clear()
-            return self._ack(cid, "ok", t_ns)
-        if name == "set_mode":
-            self._set_mode(p.mode, t_ns, reason="command")  # type: ignore[attr-defined]
-            if p.mode in ("shadow", "autonomous"):  # type: ignore[attr-defined]
-                self.head = {"pan_deg": 90.0, "tilt_deg": 130.0}
-            return self._ack(cid, "ok", t_ns)
-        if name in MOTION_COMMANDS:
-            if self.mode == "idle":
-                return self._ack(cid, "rejected", t_ns, "robot is idle: set_mode manual first")
-            if t_ns - self.last_hb_ns > HEARTBEAT_TIMEOUT_NS:
-                return self._ack(cid, "rejected", t_ns, "no heartbeat from controller")
-            if self.mode == "autonomous":
-                self._event("event/intervention", {"by": name, "previous_mode": "autonomous"}, t_ns)
-                self._set_mode("manual", t_ns, reason="intervention")
-            self.target = (float(p.linear), float(p.angular))  # type: ignore[attr-defined]
-            hold = TELEOP_HOLD_NS if name == "teleop" else int(p.duration_ms) * 1_000_000  # type: ignore[attr-defined]
-            self.target_until_ns = t_ns + hold
-            if name == "teleop":
-                return  # streams are not acked individually (too chatty); errors still are
-            return self._ack(cid, "ok", t_ns)
-        if name == "head":
-            if self.mode in ("shadow", "autonomous"):
-                return self._ack(cid, "rejected", t_ns, f"head is locked forward in {self.mode} mode")
-            if p.preset:  # type: ignore[attr-defined]
-                self.head = {"pan_deg": 90.0, "tilt_deg": 130.0}
-            if p.pan_deg is not None:  # type: ignore[attr-defined]
-                self.head["pan_deg"] = float(p.pan_deg)  # type: ignore[attr-defined]
-            if p.tilt_deg is not None:  # type: ignore[attr-defined]
-                self.head["tilt_deg"] = float(p.tilt_deg)  # type: ignore[attr-defined]
-            return self._ack(cid, "ok", t_ns)
-        if name == "ears":
-            self.ears = p.pose  # type: ignore[attr-defined]
-            return self._ack(cid, "ok", t_ns)
-        if name == "eyes":
-            self.eyes = p.model_dump()
-            return self._ack(cid, "ok", t_ns)
-        if name == "play_sound":
-            self._ack(cid, "ok", t_ns)
-            self.actions.append(_Action(cid, name, t_ns + 800_000_000))
-            return self._log("info", f"playing sound {p.asset!r} at volume {p.volume:.2f}", t_ns)  # type: ignore[attr-defined]
-        if name == "configure":
-            return self._configure(cid, p.target, p.config, t_ns)  # type: ignore[attr-defined]
-        if name == "record":
-            return self._ack(cid, "ok", t_ns, "virtual robot does not log on board; use sim recording")
-        return self._ack(cid, "rejected", t_ns, f"{name} not supported by this robot")
-
-    def _configure(self, cid: str, target: str, cfg: dict[str, Any], t_ns: int) -> None:
+    def configure_target(self, target: str, cfg: dict[str, Any], t_ns: int) -> str | None:
         if target == "cam_front":
             allowed = {"width", "height", "fps", "quality", "hfov_deg", "enabled"}
             bad = set(cfg) - allowed
             if bad:
-                return self._ack(cid, "rejected", t_ns, f"unknown camera settings: {sorted(bad)}")
+                return f"unknown camera settings: {sorted(bad)}"
             new = {**self.camera_cfg, **cfg}
             if not (64 <= int(new["width"]) <= 1920 and 48 <= int(new["height"]) <= 1080 and 0 < float(new["fps"]) <= 30):
-                return self._ack(cid, "rejected", t_ns, "camera width 64-1920, height 48-1080, fps 1-30")
+                return "camera width 64-1920, height 48-1080, fps 1-30"
             new["width"], new["height"] = int(new["width"]), int(new["height"])
             self.camera_cfg = new
-            self.rates["camera"] = _Rate(float(new["fps"]) if new.get("enabled", True) else 0)
-        elif target == "lidar_top":
+            self.rates["camera"] = Rate(float(new["fps"]) if new.get("enabled", True) else 0)
+            return None
+        if target == "lidar_top":
             bad = set(cfg) - {"enabled", "rate_hz"}
             if bad:
-                return self._ack(cid, "rejected", t_ns, f"unknown lidar settings: {sorted(bad)}")
+                return f"unknown lidar settings: {sorted(bad)}"
             self.lidar_cfg = {**self.lidar_cfg, **cfg}
-            self.rates["lidar"] = _Rate(float(self.lidar_cfg["rate_hz"]) if self.lidar_cfg["enabled"] else 0)
-        else:
-            return self._ack(cid, "rejected", t_ns, f"unknown target {target!r}")
-        self._event("event/config", {"target": target, "config": cfg, "manifest_hash": self.manifest().hash()}, t_ns)
-        return self._ack(cid, "ok", t_ns)
+            self.rates["lidar"] = Rate(float(self.lidar_cfg["rate_hz"]) if self.lidar_cfg["enabled"] else 0)
+            return None
+        return f"unknown target {target!r}"
 
     # ------------------------------------------------------------------ physics + sensors
 
     def step(self, dt: float, t_ns: int) -> None:
-        # --- safety gates
-        hb_ok = t_ns - self.last_hb_ns <= HEARTBEAT_TIMEOUT_NS
-        if not hb_ok and not self._hb_lost_reported:
-            self._hb_lost_reported = True
-            if abs(self.v) > 0.01 or self.mode != "idle":
-                self._log("warn", "heartbeat lost: stopping motors", t_ns)
-        lin, ang = self.target
-        if t_ns > self.target_until_ns or self.estop or self.mode == "idle" or not hb_ok:
-            lin, ang = 0.0, 0.0
-        lin = float(np.clip(lin, -self.kin.max_speed_mps, self.kin.max_speed_mps))
-        ang = float(np.clip(ang, -self.kin.max_yaw_rate_rps, self.kin.max_yaw_rate_rps))
-        if self.kin.type == "ackermann":
-            if abs(lin) < 0.02:
-                ang = 0.0
-            else:
-                max_w = abs(lin) * math.tan(self.kin.max_steer_rad or 0.45) / self.wheelbase_m
-                ang = float(np.clip(ang, -max_w, max_w))
+        lin, ang, hb_ok = self.gated_target(t_ns)  # every safety rule lives in RobotCore
 
         # --- first-order actuator response
         a_max, alpha_max = 1.2, 10.0
@@ -413,39 +260,3 @@ class VirtualWard:
             "heartbeat_ok": hb_ok,
             "kinematics": self.kin.type,
         }
-
-    def actions_done(self, t_ns: int) -> None:
-        if not self.actions:
-            return
-        keep = []
-        for a in self.actions:
-            if t_ns >= a.done_ns:
-                self._result(a.command_id, "done", t_ns)
-            else:
-                keep.append(a)
-        self.actions = keep
-
-    # ------------------------------------------------------------------ emit helpers
-
-    def _set_mode(self, mode: str, t_ns: int, reason: str) -> None:
-        if mode == self.mode:
-            return
-        prev, self.mode = self.mode, mode
-        if mode == "idle":
-            self.target = (0.0, 0.0)
-        self._event("event/mode", {"mode": mode, "previous": prev, "reason": reason}, t_ns)
-
-    def _tel(self, topic: str, data: dict[str, Any], t_ns: int, payload: bytes | None = None) -> None:
-        self.sink(Message(kind="telemetry", topic=topic, data=data, t_ns=t_ns), payload)
-
-    def _event(self, topic: str, data: dict[str, Any], t_ns: int) -> None:
-        self.sink(Message(kind="event", topic=topic, data=data, t_ns=t_ns), None)
-
-    def _log(self, level: str, msg: str, t_ns: int) -> None:
-        self.sink(Message(kind="event", topic="log", data={"level": level, "msg": msg, "source": "ward-agent"}, t_ns=t_ns), None)
-
-    def _ack(self, cid: str, status: str, t_ns: int, detail: str | None = None) -> None:
-        self.sink(Message(kind="ack", command_id=cid, status=status, detail=detail, t_ns=t_ns), None)
-
-    def _result(self, cid: str, status: str, t_ns: int, data: dict[str, Any] | None = None) -> None:
-        self.sink(Message(kind="result", command_id=cid, status=status, data=data, t_ns=t_ns), None)

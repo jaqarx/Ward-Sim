@@ -79,7 +79,11 @@ class LiveStore {
       // Heartbeat: if this tab closes or stalls, the robot stops within 500 ms.
       this.hb = window.setInterval(() => this.send({ type: "heartbeat" }), 200);
     };
-    ws.onclose = () => {
+    ws.onclose = (ev) => {
+      if (ev.code === 4401) {
+        location.href = "/login";
+        return;
+      }
       if (this.hb) window.clearInterval(this.hb);
       this.hb = null;
       this.ws = null;

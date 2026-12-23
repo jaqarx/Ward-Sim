@@ -1,6 +1,6 @@
 # Ward Sim — Specification (draft v0.4)
 
-Status: **draft, waiting on review**. Nothing gets built until this is approved.
+Status: **M1–M2 built; M3 in progress** (tracer-bullet: thin end-to-end slices, every device not yet owned is mocked; see section 14.1).
 
 Changes since v0.4 (built in v0.1 of the code): `drive`/`teleop` use linear/angular for all drive types; replay runs in the browser on a timeline fetched from the server; the virtual camera defaults to 640×360 so it can render in real time.
 
@@ -485,6 +485,52 @@ ward_sim/
 8. **M8 – Extras:** onboard inference on the Pi, Wi-Fi + BLE links, MCAP export, real-to-sim experiments.
 
 Each milestone ends with passing tests and a demo you can run locally.
+
+
+### 14.1 M3 plan: real Ward over USB (tracer bullet)
+
+**Goal:** the sim talks to a `ward-agent` process exactly as it talks to the virtual Ward. The same program runs on the Pi with real drivers, or on the laptop with every device mocked, so the whole path (UI → link → agent → drivers → telemetry → on-robot logs → log sync) works before the hardware is wired.
+
+**Shared core.** The command handling, modes and safety rules move out of the virtual Ward into `ward_agent.core.RobotCore`. The virtual Ward and the real agent both subclass it, so safety behaviour is identical by construction and covered by one set of tests. Subclasses only implement the body: apply motion, set head/ears/eyes, play sounds, configure sensors, read sensors.
+
+**Drivers** (`agent/ward_agent/drivers/`), each with a mock behind the same interface, picked per device in `ward-agent.toml`:
+
+| Device | Real driver | Mock |
+|---|---|---|
+| Camera Module 3 | `picamera2` (apt `python3-picamera2`), JPEG at the configured size/fps | Synthetic test card (moving pattern, timestamp, head angles drawn on it) |
+| Head + ears (PCA9685 ch0–3) | `adafruit-circuitpython-servokit`; channels, neutral angles and limits from config (defaults from `jaqarx/Ward`: pan 90, tilt 130, ears ch2/ch3) | Records angles, slews at servo speed |
+| Drive base (ELEGOO UNO + shield) | Serial line protocol to our UNO sketch (`firmware/uno/ward_base/`): motors, MPU6050, HC-SR04, line sensors, battery, **its own 300 ms motor watchdog** | Fake UNO speaking the same protocol over a pseudo-terminal, so the real serial driver code is exercised; kinematic model of the base |
+| Eyes, speaker, mic, ToF, encoders | Not wired yet | Mocks (state only; encoders and ToF report `available: false`) |
+
+**UNO serial protocol (v1)**, 115200 baud, ASCII lines ending in `*XX` (XOR checksum of the bytes before `*`, like NMEA):
+
+| Direction | Line | Meaning |
+|---|---|---|
+| Pi → UNO | `M <left> <right>` | Motor PWM −255…255 per side. Any valid `M` feeds the watchdog |
+| Pi → UNO | `S` | Stop motors now |
+| Pi → UNO | `?` | Ask for `I` |
+| UNO → Pi | `I ward-base <proto> <imu>` | Hello: firmware id, protocol version, IMU found (`mpu6050`/`none`) |
+| UNO → Pi | `T <ms> <ax> <ay> <az> <gx> <gy> <gz> <encL> <encR> <us_mm> <line> <batt_mv> <flags>` | Telemetry at 50 Hz: accel in mg, gyro in 0.01 °/s, encoder ticks (0 until fitted), ultrasonic mm (0 = no echo), line sensor bits, battery mV, flags (bit0 watchdog tripped, bit1 stopped by `S`) |
+
+The Pi converts Twist (linear, angular) into left/right PWM with a calibrated gain (`base.pwm_per_mps`, `base.track_m`, `base.min_pwm` dead-band in config). Without encoders this is open loop; when encoders are fitted the same protocol carries ticks and a wheel-speed PID can move onto the UNO.
+
+**Safety layers** (outermost first): browser heartbeat → agent (500 ms, shared core) → UNO watchdog (300 ms without `M`) → physical power switch. The agent also stops on serial loss and refuses motion if the base never said hello.
+
+**On-robot logging.** `record` starts and stops a SessionRecorder on the Pi into `~/ward/library` (same segment format, `recorded_by: "ward-agent"`, `log_source: "ward-agent"`). A storage cap (default 15 GB, `logging.max_gb`) deletes the oldest segments already fetched by the sim, then refuses to record if still over. The agent serves `GET /v1/segments`, `GET /v1/segments/{id}` and `GET /v1/segments/{id}/archive` (tar). The sim's Library gets **Fetch from robot**: it lists the robot's segments, downloads the ones it doesn't have, validates checksums, and marks them fetched on the robot (`POST /v1/segments/{id}/fetched`).
+
+**Behaviours.** The face tracking from `jaqarx/Ward` (Haar cascade, P-controller KP 0.015, ears happy/sad) becomes a behaviour toggled by a new `behavior` command; it only moves the head in `idle`/`manual` (the head is locked forward otherwise). Needs OpenCV (apt `python3-opencv`); rejected cleanly if missing.
+
+**Running it.**
+- Laptop, all mocked: `uv run ward-agent serve --mock` then connect the sim with **USB** or **Wi-Fi** to `http://127.0.0.1:8766` (8765 is taken on this laptop).
+- Pi: `agent/README.md` covers the venv (`--system-site-packages` for picamera2), I2C, the UNO sketch upload, USB networking (Pi 5 USB-C in gadget mode, Pi at `10.55.0.1`), and a systemd unit.
+
+**Slices** (each one ends runnable and tested):
+1. Shared core extracted; virtual Ward on it; all existing tests still pass.
+2. `ward-agent serve --mock`: camera, head/ears, base mocks; sim connects over the WebSocket link and drives it.
+3. UNO protocol + serial driver + fake UNO over a pty + the UNO sketch.
+4. On-robot recording, storage cap, segment API, Fetch from robot.
+5. Real Pi drivers (picamera2, servokit) + Pi setup guide. *Needs hardware to verify.*
+6. Face-tracking behaviour.
 
 ## 15. Decisions so far
 
